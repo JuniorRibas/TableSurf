@@ -221,7 +221,8 @@ public final class MySQLDriver: DatabaseDriver, @unchecked Sendable {
             return QueryResult(
                 columns: definitions.map(\.name),
                 rows: mysqlRows.map { Self.decode(row: $0, previewLimit: previewLimit) },
-                columnTypes: definitions.isEmpty ? nil : definitions.map(Self.typeName)
+                columnTypes: definitions.isEmpty ? nil : definitions.map(Self.typeName),
+                columnOrigins: definitions.isEmpty ? nil : definitions.map(Self.origin)
             )
         } catch {
             throw DriverError.queryFailed(String(describing: error))
@@ -240,6 +241,7 @@ public final class MySQLDriver: DatabaseDriver, @unchecked Sendable {
         final class Accumulator: @unchecked Sendable {
             var columns: [String] = []
             var columnTypes: [String]?
+            var columnOrigins: [ColumnOrigin?]?
             var rows: [[SQLValue]] = []
             var failure: (any Error)?
         }
@@ -253,10 +255,12 @@ public final class MySQLDriver: DatabaseDriver, @unchecked Sendable {
                 if accumulator.columns.isEmpty {
                     accumulator.columns = row.columnDefinitions.map(\.name)
                     accumulator.columnTypes = row.columnDefinitions.map(Self.typeName)
+                    accumulator.columnOrigins = row.columnDefinitions.map(Self.origin)
                 }
                 accumulator.rows.append(Self.decode(row: row, previewLimit: previewLimit))
                 if accumulator.rows.count >= batchSize {
-                    let batch = RowBatch(columns: accumulator.columns, rows: accumulator.rows, columnTypes: accumulator.columnTypes)
+                    let batch = RowBatch(columns: accumulator.columns, rows: accumulator.rows,
+                                     columnTypes: accumulator.columnTypes, columnOrigins: accumulator.columnOrigins)
                     accumulator.rows.removeAll(keepingCapacity: true)
                     do {
                         try onBatch(batch)
@@ -270,8 +274,16 @@ public final class MySQLDriver: DatabaseDriver, @unchecked Sendable {
         }
         if let failure = accumulator.failure { throw failure }
         if !accumulator.rows.isEmpty {
-            try onBatch(RowBatch(columns: accumulator.columns, rows: accumulator.rows, columnTypes: accumulator.columnTypes))
+            try onBatch(RowBatch(columns: accumulator.columns, rows: accumulator.rows,
+                                     columnTypes: accumulator.columnTypes, columnOrigins: accumulator.columnOrigins))
         }
+    }
+
+    /// Tabela e coluna reais (`orgTable`/`orgName`, não os aliases da consulta).
+    static func origin(_ definition: MySQLProtocol.ColumnDefinition41) -> ColumnOrigin? {
+        guard !definition.orgTable.isEmpty, !definition.orgName.isEmpty else { return nil }
+        return .named(schema: definition.schema.isEmpty ? nil : definition.schema,
+                      table: definition.orgTable, column: definition.orgName)
     }
 
     /// Nome SQL do tipo de uma coluna do resultado. O protocolo manda TEXT e BLOB com o

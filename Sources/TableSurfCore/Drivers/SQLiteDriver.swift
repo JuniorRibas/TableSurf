@@ -103,13 +103,15 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
         try queue.sync {
             var columns: [String] = []
             var columnTypes: [String]?
+            var columnOrigins: [ColumnOrigin?]?
             var rows: [[SQLValue]] = []
             try step(sql, batchSize: .max, previewLimit: previewLimit) { batch in
                 columns = batch.columns
                 columnTypes = batch.columnTypes
+                columnOrigins = batch.columnOrigins
                 rows.append(contentsOf: batch.rows)
             }
-            return QueryResult(columns: columns, rows: rows, columnTypes: columnTypes)
+            return QueryResult(columns: columns, rows: rows, columnTypes: columnTypes, columnOrigins: columnOrigins)
         }
     }
 
@@ -144,6 +146,12 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
         let columns: [String] = (0..<columnCount).map { String(cString: sqlite3_column_name(statement, $0)) }
         var columnTypes: [String] = (0..<columnCount).map { index in
             sqlite3_column_decltype(statement, index).map { String(cString: $0).lowercased() } ?? ""
+        }
+        // Tabela/coluna de origem (o SQLite do sistema tem ENABLE_COLUMN_METADATA).
+        let columnOrigins: [ColumnOrigin?] = (0..<columnCount).map { index in
+            guard let table = sqlite3_column_table_name(statement, index),
+                  let column = sqlite3_column_origin_name(statement, index) else { return nil }
+            return .named(schema: nil, table: String(cString: table), column: String(cString: column))
         }
         var typesFromFirstRow = false
         var rows: [[SQLValue]] = []
@@ -207,12 +215,12 @@ public final class SQLiteDriver: DatabaseDriver, @unchecked Sendable {
             }
             rows.append(row)
             if rows.count >= batchSize {
-                try onBatch(RowBatch(columns: columns, rows: rows, columnTypes: columnTypes))
+                try onBatch(RowBatch(columns: columns, rows: rows, columnTypes: columnTypes, columnOrigins: columnOrigins))
                 rows.removeAll(keepingCapacity: true)
             }
         }
         // Sempre entrega o último lote, mesmo vazio: quem chama usa as colunas dele.
-        try onBatch(RowBatch(columns: columns, rows: rows, columnTypes: columnTypes))
+        try onBatch(RowBatch(columns: columns, rows: rows, columnTypes: columnTypes, columnOrigins: columnOrigins))
     }
 
     /// Classe de armazenamento de um valor, para colunas sem tipo declarado.

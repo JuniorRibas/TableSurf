@@ -89,7 +89,7 @@ private struct TableDataPane: View {
             NavigationStack {
                 RowDetailView(model: model, target: target) { link in
                     detail = nil
-                    navigator.open(table: link.table, filter: link.filter)
+                    navigator.follow(table: link.table, filter: link.filter)
                 }
             }
             .presentationDetents([.medium, .large])
@@ -128,7 +128,9 @@ private struct TableDataPane: View {
 
     private var grid: some View {
         DataGrid(
-            columns: model.columns.map(GridColumn.init(column:)),
+            columns: model.columns.enumerated().map { index, column in
+                GridColumn(column: column, foreignTable: model.linkColumns[index]?.referencedTable)
+            },
             rows: model.rows,
             rowsVersion: model.rowsVersion,
             scrollResetToken: model.firstPageVersion,
@@ -138,6 +140,7 @@ private struct TableDataPane: View {
             linkColumns: Set(model.linkColumns.keys),
             rowHeight: settings.rowHeight,
             zebra: settings.zebraStripes,
+            typeColors: settings.typeColors,
             selectedRow: detail?.row,
             onTapCell: { row, col in
                 Haptics.selection()
@@ -147,6 +150,7 @@ private struct TableDataPane: View {
                 guard col < model.columns.count else { return }
                 Task { await model.toggleSort(model.columns[col].name) }
             },
+            onTapLink: { row, col in followLink(row: row, col: col) },
             onNearEnd: {
                 Task { await model.loadMore() }
             },
@@ -412,10 +416,7 @@ private struct TableDataPane: View {
                 title: "Abrir \(key.referencedTable)",
                 image: UIImage(systemName: "arrow.up.forward.circle")
             ) { _ in
-                navigator.open(
-                    table: key.referencedTable,
-                    filter: TableLinkFilter(column: key.referencedColumns[0], value: value.display)
-                )
+                followLink(row: row, col: col)
             })
         }
 
@@ -435,6 +436,18 @@ private struct TableDataPane: View {
             UIMenu(options: .displayInline, children: navigation),
             UIMenu(options: .displayInline, children: edit),
         ])
+    }
+
+    /// Abre a tabela referenciada pela FK da célula, filtrada pelo valor.
+    private func followLink(row: Int, col: Int) {
+        guard let key = model.linkColumns[col], row < model.rows.count, col < model.rows[row].count else { return }
+        let value = model.rows[row][col]
+        guard value != .null, !value.isTruncated else { return }
+        Haptics.tap()
+        navigator.follow(
+            table: key.referencedTable,
+            filter: TableLinkFilter(column: key.referencedColumns[0], value: value.display)
+        )
     }
 
     private func headerMenu(col: Int) -> UIMenu? {

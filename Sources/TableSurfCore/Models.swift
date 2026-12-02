@@ -408,12 +408,22 @@ public struct QueryResult: Sendable {
     /// Tipo de cada coluna como o servidor o descreveu (ex.: "integer", "varchar(255)").
     /// `nil` quando o driver não informa; uma entrada vazia quando aquela coluna não tem tipo.
     public var columnTypes: [String]?
+    /// De qual tabela/coluna veio cada coluna do resultado (`nil` para expressões).
+    /// `nil` inteiro quando o driver não informa.
+    public var columnOrigins: [ColumnOrigin?]?
 
-    public init(columns: [String], rows: [[SQLValue]], affectedRows: Int? = nil, columnTypes: [String]? = nil) {
+    public init(
+        columns: [String],
+        rows: [[SQLValue]],
+        affectedRows: Int? = nil,
+        columnTypes: [String]? = nil,
+        columnOrigins: [ColumnOrigin?]? = nil
+    ) {
         self.columns = columns
         self.rows = rows
         self.affectedRows = affectedRows
         self.columnTypes = columnTypes
+        self.columnOrigins = columnOrigins
     }
 
     /// Tipo da coluna `index`, ou `nil` quando desconhecido.
@@ -421,6 +431,16 @@ public struct QueryResult: Sendable {
         guard let columnTypes, index < columnTypes.count, !columnTypes[index].isEmpty else { return nil }
         return columnTypes[index]
     }
+}
+
+/// Origem de uma coluna de resultado: a coluna de tabela de onde o valor saiu, mesmo
+/// com alias (`SELECT p.cd_filial AS filial FROM pedido p`). É o que permite mostrar
+/// chaves e seguir FKs no resultado de uma consulta livre.
+public enum ColumnOrigin: Sendable, Hashable {
+    /// MySQL e SQLite descrevem pelo nome (`schema` vazio/nil quando não se aplica).
+    case named(schema: String?, table: String, column: String)
+    /// Postgres descreve pelo OID da tabela e o número do atributo.
+    case postgres(tableOID: UInt32, attribute: Int16)
 }
 
 // MARK: - Errors
