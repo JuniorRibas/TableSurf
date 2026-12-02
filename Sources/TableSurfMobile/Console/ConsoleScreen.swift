@@ -9,12 +9,15 @@ import TableSurfCore
 struct ConsoleScreen: View {
     @Environment(AppState.self) private var state
     @Environment(AppSettings.self) private var settings
+    @Environment(Navigator.self) private var navigator
     @Environment(\.horizontalSizeClass) private var sizeClass
     let connectionID: UUID
     let driver: any DatabaseDriver
 
     @State private var editor = SQLEditorController()
     @State private var result: QueryResult?
+    /// PK/FK das colunas do resultado (pela coluna de origem), carregadas depois dele.
+    @State private var resultKeys: [Int: ResultColumnKey] = [:]
     @State private var blobPreview: BlobPreviewTarget?
     @State private var resultVersion = 0
     @State private var message: String?
@@ -61,7 +64,32 @@ struct ConsoleScreen: View {
             if tabRef == nil {
                 tabRef = session.tabs.first { $0.kind == .query } ?? session.newQuery()
             }
+            restoreSnapshot()
         }
+        .onDisappear { saveSnapshot() }
+    }
+
+    // MARK: - Resultado guardado
+
+    /// Ao voltar de uma FK seguida (ou de uma tabela), o resultado reaparece.
+    private func restoreSnapshot() {
+        guard result == nil, !isRunning, let snapshot = navigator.consoleSnapshots[connectionID] else { return }
+        result = snapshot.result
+        resultKeys = snapshot.keys
+        message = snapshot.message
+        lastWasSelect = snapshot.lastWasSelect
+        resultVersion += 1
+    }
+
+    private func saveSnapshot() {
+        // Sem resultado (limpo, ou consulta ainda rodando): nada a trazer de volta.
+        guard let result, !isRunning else {
+            navigator.consoleSnapshots[connectionID] = nil
+            return
+        }
+        navigator.consoleSnapshots[connectionID] = ConsoleSnapshot(
+            result: result, keys: resultKeys, message: message, lastWasSelect: lastWasSelect
+        )
     }
 
     private var content: some View {
@@ -351,18 +379,26 @@ struct ConsoleScreen: View {
             } else {
                 DataGrid(
                     columns: result.columns.enumerated().map { index, name in
-                        GridColumn(name: name, type: result.type(ofColumn: index))
+                        GridColumn(
+                            name: name,
+                            type: result.type(ofColumn: index),
+                            isPrimaryKey: resultKeys[index]?.isPrimaryKey ?? false,
+                            foreignTable: resultKeys[index]?.foreignKey?.referencedTable
+                        )
                     },
                     rows: result.rows,
                     rowsVersion: resultVersion,
                     scrollResetToken: resultVersion,
+                    linkColumns: Set(resultKeys.filter { $0.value.foreignKey != nil }.keys),
                     rowHeight: settings.rowHeight,
                     zebra: settings.zebraStripes,
+                    typeColors: settings.typeColors,
                     selectedRow: detailRow,
                     onTapCell: { row, _ in
                         Haptics.selection()
                         detailRow = row
                     },
+                    onTapLink: { row, col in followLink(row: row, col: col) },
                     cellMenu: { row, col in resultCellMenu(row: row, col: col) }
                 )
             }
@@ -404,6 +440,14 @@ struct ConsoleScreen: View {
                 blobPreview = BlobPreviewTarget(title: result.columns[col], data: data)
             })
         }
+        if let key = resultKeys[col]?.foreignKey, value != .null, !value.isTruncated {
+            children.append(UIAction(
+                title: "Abrir \(key.referencedTable)",
+                image: UIImage(systemName: "arrow.up.forward.square")
+            ) { _ in
+                followLink(row: row, col: col)
+            })
+        }
         return UIMenu(title: result.columns[col], children: children + [
             UIAction(title: "Copiar valor", image: UIImage(systemName: "doc.on.doc")) { _ in
                 UIPasteboard.general.string = value.copyText
@@ -417,6 +461,30 @@ struct ConsoleScreen: View {
                 detailRow = row
             },
         ])
+    }
+
+    /// Abre a tabela referenciada pela FK, filtrada pelo valor. O resultado fica
+    /// guardado e o botão Voltar traz de volta para cá.
+    private func followLink(row: Int, col: Int) {
+        guard let result, let key = resultKeys[col]?.foreignKey,
+              row < result.rows.count, col < result.rows[row].count else { return }
+        let value = result.rows[row][col]
+        guard value != .null, !value.isTruncated else { return }
+        Haptics.tap()
+        flushScript()
+        saveSnapshot()
+        navigator.follow(
+            table: key.referencedTable,
+            filter: TableLinkFilter(column: key.referencedColumns[0], value: value.display)
+        )
+    }
+
+    /// Descobre PK/FK das colunas do resultado. Enfeite: falha não aparece para o usuário.
+    private func loadResultKeys(for result: QueryResult, version: Int) async {
+        guard let origins = result.columnOrigins else { return }
+        let keys = (try? await SchemaMetadata.resultKeys(driver: driver, origins: origins)) ?? [:]
+        guard version == resultVersion, !keys.isEmpty else { return }
+        resultKeys = keys
     }
 
     // MARK: - Toolbar
@@ -537,6 +605,7 @@ struct ConsoleScreen: View {
         isRunning = true
         errorMessage = nil
         result = nil
+        resultKeys = [:]
         message = nil
         detailRow = nil
         defer {
@@ -586,8 +655,13 @@ struct ConsoleScreen: View {
         }
 
         lastWasSelect = wasSelect
-        result = lastResult ?? QueryResult(columns: [], rows: [])
+        let finished = lastResult ?? QueryResult(columns: [], rows: [])
+        result = finished
         resultVersion += 1
+        if !finished.columns.isEmpty {
+            let version = resultVersion
+            Task { await loadResultKeys(for: finished, version: version) }
+        }
         message = summary(
             statements: statements.count,
             executed: executed,
@@ -603,7 +677,12 @@ struct ConsoleScreen: View {
         final class Sink: @unchecked Sendable {
             var columns: [String] = []
             var columnTypes: [String]?
+            var columnOrigins: [ColumnOrigin?]?
             var rows: [[SQLValue]] = []
+
+            var result: QueryResult {
+                QueryResult(columns: columns, rows: rows, columnTypes: columnTypes, columnOrigins: columnOrigins)
+            }
         }
         let sink = Sink()
         do {
@@ -613,16 +692,15 @@ struct ConsoleScreen: View {
                 if sink.columns.isEmpty {
                     sink.columns = batch.columns
                     sink.columnTypes = batch.columnTypes
+                    sink.columnOrigins = batch.columnOrigins
                 }
                 sink.rows.append(contentsOf: batch.rows)
             }
         } catch {
-            if error is CancellationError || token.isCancelled {
-                return QueryResult(columns: sink.columns, rows: sink.rows, columnTypes: sink.columnTypes)
-            }
+            if error is CancellationError || token.isCancelled { return sink.result }
             throw error
         }
-        return QueryResult(columns: sink.columns, rows: sink.rows, columnTypes: sink.columnTypes)
+        return sink.result
     }
 
     private func cancelRunningQuery() {
@@ -661,6 +739,14 @@ struct ConsoleScreen: View {
             errorMessage = error.localizedDescription
         }
     }
+}
+
+/// Resultado do console guardado no `Navigator` enquanto se navega para outra tela.
+struct ConsoleSnapshot {
+    var result: QueryResult
+    var keys: [Int: ResultColumnKey]
+    var message: String?
+    var lastWasSelect: Bool
 }
 
 private enum ScriptPrompt: Equatable {
